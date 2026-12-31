@@ -620,4 +620,43 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port de-embedding in a lossy medi
   CHECK(left_out >= 4);
 }
 
+TEST_CASE_METHOD(test::SharedTempDir,
+                 "Floquet port de-embedding in a constant lossy medium",
+                 "[floquetport][Serial][Parallel]")
+{
+  // A cell filled with a constant medium with a loss tangent or a conductivity. The port
+  // condition leaves out the loss, but the de-embedding removes the attenuation between the
+  // ports and their reference planes, here both at the center of the cell, where the
+  // transmission is then 1 in magnitude. What remains is the reflection of the lossless
+  // port condition, of the order of tan δ / 4.
+  const bool conductive = GENERATE(true, false);
+  CAPTURE(conductive);
+  constexpr double eps = 4.0, tan_delta = 0.05, L = FloquetInterface::L;
+  const double k0 = FloquetInterface::Wavenumber();
+  const double kF = std::sqrt(eps) * k0 * std::sin(20.0 * std::numbers::pi / 180.0);
+  nlohmann::json medium = {{"Permittivity", eps}};
+  if (conductive)
+  {
+    medium["Conductivity"] =
+        tan_delta * eps * 2.0 * std::numbers::pi * 1.0e11 * electromagnetics::epsilon0_;
+  }
+  else
+  {
+    medium["LossTan"] = tan_delta;
+  }
+  FloquetInterface interface(temp_dir, medium, medium, kF, true, 0.5 * L);
+  const auto &port1 = interface.Port(1), &port2 = interface.Port(2);
+  const auto gamma = std::sqrt(eps * (1.0 - 1i * tan_delta) * k0 * k0 - kF * kF);
+  const auto f1 = port1.GetDeembeddingFactor(0, 0), f2 = port2.GetDeembeddingFactor(0, 0);
+  CAPTURE(f1, f2, gamma);
+  CHECK(std::abs(f1 - std::exp(0.5i * gamma * L)) < 1.0e-8);
+  CHECK(std::abs(f2 - std::exp(0.5i * gamma * L)) < 1.0e-8);
+
+  const auto S2 = port2.GetAllSParameters(interface.Solve());
+  const auto S21 = S2.at({0, 0, true});
+  CAPTURE(S21, S21 * f1 * f2);
+  CHECK(std::abs(S21) < 0.98);
+  CHECK_THAT(std::abs(S21 * f1 * f2), WithinAbs(1.0, 1.0e-3));
+}
+
 }  // namespace palace

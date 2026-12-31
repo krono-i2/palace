@@ -784,7 +784,9 @@ for implementation details.
     ``\epsilon_r(s)+\sigma_\mathrm{user}/(\epsilon_0 s)`` and real-power normalization, including lossy
     diffraction orders. Its additive user `Conductivity` must also be isotropic. Constant
     materials retain the existing lossless-port approximation: their `LossTan` and
-    `Conductivity` are not used in the port coefficients.
+    `Conductivity` are not used in the port coefficients. They are used in the propagation
+    constants of the de-embedding with `"Offset"`, which so also removes the attenuation
+    between the reference plane and the port.
 
 In the frequency domain, the excitation of each port is normalized to have unit
 time-averaged incident power over the port boundary surface (see the

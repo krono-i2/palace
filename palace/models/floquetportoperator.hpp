@@ -112,7 +112,8 @@ public:
   std::complex<double> GetGamma0() const { return gamma0; }
 
   // De-embedding factor exp(iγ_mn d) of the order (m, n) at the current frequency, with
-  // the outgoing propagation constant γ_mn of the order and the offset d of the port: it
+  // the outgoing propagation constant γ_mn of the order in the port medium, with the loss
+  // tangent and conductivity of a constant one, and the offset d of the port: it
   // moves the reference plane of the S-parameters of the order by d into the model, both
   // for an outgoing order observed at the port and for the incident order of the port
   // when it is driven. 1 without an offset, and NaN for an order below cutoff, which
@@ -231,6 +232,9 @@ private:
   double mu_eps_port_inf;  // mu_r * eps_r with the high-frequency permittivity
   int port_material = -1;  // Frequency-dependent material (model) of the port medium
   double mu_r_port;        // mu_r (for DtN coefficient and excitation)
+  // Im{eps_r} from the loss tangent, and the conductivity, of a constant port medium: the
+  // port condition leaves them out, but the de-embedding does not.
+  double eps_imag_port, sigma_port;
 
 private:
   // Diffraction order limits.

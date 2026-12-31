@@ -223,11 +223,14 @@ FloquetPortData::FloquetPortData(const config::FloquetPortData &data,
     // own elements with that volume attribute.
     double c_local = -1.0;
     double muinv_local = -1.0;
+    std::array<double, 2> loss_local = {0.0, 0.0};
     if (port_vol_attr > 0)
     {
       c_local = mat_op.GetLightSpeedMin(port_vol_attr);
       muinv_local = mat_op.GetInvPermeability(port_vol_attr)(0, 0);
       port_material = mat_op.GetFrequencyDependentPermittivityModelMaterial(port_vol_attr);
+      loss_local = {mat_op.GetPermittivityImag(port_vol_attr)(0, 0),
+                    mat_op.GetConductivity(port_vol_attr)(0, 0)};
     }
 
     // Broadcast from the rank that found a valid attribute.
@@ -237,11 +240,14 @@ FloquetPortData::FloquetPortData(const config::FloquetPortData &data,
                 "Could not find volume element adjacent to Floquet port!");
     MPI_Bcast(&c_local, 1, MPI_DOUBLE, found_rank, comm);
     MPI_Bcast(&muinv_local, 1, MPI_DOUBLE, found_rank, comm);
+    MPI_Bcast(loss_local.data(), 2, MPI_DOUBLE, found_rank, comm);
     MPI_Bcast(&port_material, 1, MPI_INT, found_rank, comm);
 
     MFEM_VERIFY(c_local > 0.0, "Invalid material speed of light at Floquet port!");
     mu_eps_port = mu_eps_port_inf = 1.0 / (c_local * c_local);
     mu_r_port = 1.0 / muinv_local;
+    eps_imag_port = loss_local[0];
+    sigma_port = loss_local[1];
   }
 
   // Determine max diffraction order.
@@ -631,7 +637,7 @@ void FloquetPortData::Initialize(double omega)
   // A frequency-dependent port medium uses its complete wave permittivity ε(iω) + σ/(iω),
   // with its user conductivity, whose loss makes the propagation constants complex. A
   // constant port medium keeps its real permittivity, without a loss tangent or
-  // conductivity.
+  // conductivity, which only enter the de-embedding.
   mu_eps_port = (port_material < 0)
                     ? std::complex<double>(mu_eps_port_inf, 0.0)
                     : mu_r_port * mat_op.EvaluateFrequencyDependentWavePermittivity(
@@ -765,7 +771,14 @@ std::complex<double> FloquetPortData::GetDeembeddingFactor(int m, int n) const
   {
     return 1.0;
   }
-  const auto gamma_sq = FindOrder(m, n).gamma_sq;
+  auto gamma_sq = FindOrder(m, n).gamma_sq;
+  if (port_material < 0)
+  {
+    // The wave between the reference plane and the port decays with the loss tangent and
+    // the conductivity of a constant medium, which the port condition leaves out:
+    // Im{ε} + σ/(iω).
+    gamma_sq += 1i * omega0 * mu_r_port * (omega0 * eps_imag_port - sigma_port);
+  }
   const auto gamma = mode_assembly::PropagationConstant(gamma_sq);
   if (gamma_sq.real() < 0.0 && -gamma.imag() * d_offset > std::log(1.0e3))
   {
