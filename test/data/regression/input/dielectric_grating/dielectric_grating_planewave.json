@@ -68,14 +68,16 @@
         "Attributes": [5],
         "Excitation": 1,
         "IncidentPolarization": "TE",
-        "MaxOrder": 1
+        "MaxOrder": 1,
+        "Offset": 1.5  // cm, de-embeds each order with its own propagation constant
       },
       {
         "Index": 2,
         "Attributes": [6],
         "Excitation": 2,
         "IncidentPolarization": "TM",
-        "MaxOrder": 1
+        "MaxOrder": 1,
+        "Offset": 2.0
       }
     ]
   },

@@ -933,10 +933,10 @@ palace::test::CustomCheck TestFloquetPlaneWave(int port_ex, int pw_ex, double at
 // Reciprocity of the coupling between a wave port and the specular order of a Floquet port,
 // compared as complex values: S[w][f] of port-S.csv, with the Floquet port excited, and
 // S[Pf(0;0)..][w] of port-floquet-S.csv, with the wave port excited, are equal for a
-// reciprocal structure at normal incidence. Both carry the de-embedding factor of the wave
-// port once, on the observation side for the one and on the source side for the other. The
+// reciprocal structure at normal incidence. Both carry the de-embedding factor of each port
+// once, on the observation side for the one and on the source side for the other. The
 // magnitude and power checks of TestFloquetSParams can't see a missing factor: for a
-// lossless wave port, it is a phase.
+// lossless port, it is a phase.
 palace::test::CustomCheck TestFloquetWaveReciprocity(std::string wave_id,
                                                      std::string floquet_id, double atol)
 {
@@ -4213,7 +4213,9 @@ TEST_CASE("dielectric_grating_adaptive", "[Serial][Parallel][GPU][Regression]")
 // by a plane wave (excitation 4). The polarizations of the plane waves are along the TE and
 // TM unit vectors of the ports. The S-parameters of the plane waves are normalized to them,
 // and agree with those of the port excitations to the discretization error of the incident
-// field (below 2e-3 here); all satisfy the power balance.
+// field (below 2e-3 here); all satisfy the power balance. The ports have offsets, so that
+// the phase of each order depends on its own propagation constant, and the S-parameters are
+// also compared to the reference as complex values.
 TEST_CASE("dielectric_grating_planewave", "[Serial][Parallel][GPU][Regression]")
 {
   palace::test::RegressionOptions opts;
@@ -4222,13 +4224,16 @@ TEST_CASE("dielectric_grating_planewave", "[Serial][Parallel][GPU][Regression]")
   opts.excluded_columns = {"Maximum", "Minimum"};
   opts.paraview_fields = false;
   auto check_ref = TestFloquetSParams(opts.rtol, opts.atol);
+  auto check_complex = ComparePortSParameters(opts.rtol, 1.0e-6);
   auto check_te = TestFloquetPlaneWave(1, 3, 2.0e-3);
   auto check_tm = TestFloquetPlaneWave(2, 4, 2.0e-3);
   opts.custom_checks["port-floquet-S.csv"] =
-      [check_ref, check_te, check_tm](palace::Table &actual, palace::Table &reference,
-                                      const std::filesystem::path &path)
+      [check_ref, check_complex, check_te, check_tm](palace::Table &actual,
+                                                     palace::Table &reference,
+                                                     const std::filesystem::path &path)
   {
     check_ref(actual, reference, path);
+    check_complex(actual, reference, path);
     check_te(actual, reference, path);
     check_tm(actual, reference, path);
   };
@@ -4252,8 +4257,8 @@ TEST_CASE("floquet_lumped", "[Serial][Parallel][GPU][Regression]")
                                   opts);
 }
 
-// The wave port has an offset, so that the couplings between the ports carry its
-// de-embedding factor, which both must include once (TestFloquetWaveReciprocity).
+// Both ports have an offset, so that the couplings between them carry the de-embedding
+// factor of each port, which both must include once (TestFloquetWaveReciprocity).
 TEST_CASE("floquet_wave", "[Serial][Parallel][GPU][Regression]")
 {
   palace::test::RegressionOptions opts;
