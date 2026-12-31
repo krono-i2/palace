@@ -572,4 +572,52 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port de-embedding to an interface
   CHECK(std::abs(S2.at({0, 0, !is_te})) < 1.0e-8);
 }
 
+TEST_CASE_METHOD(test::SharedTempDir, "Floquet port de-embedding in a lossy medium",
+                 "[floquetport][Serial][Parallel]")
+{
+  // The factor exp(i γ d) of each order at port 2, next to a lossy medium, with the complex
+  // propagation constant γ of the order in the medium. In a Lorentz medium, the orders
+  // below cutoff carry power, and those which decay by more than 60 dB over the offset are
+  // left out. The offset is the length of the cell, d = L: the decay |Im γ| d of the orders
+  // (±1, 0) is about 3, and that of the orders (±2, ±2) about 9.
+  constexpr double eps = 2.25, L = FloquetInterface::L;
+  const double k0 = FloquetInterface::Wavenumber(), kF = 0.3 * k0;
+  constexpr double strength = 0.5, resonance = 150.0, damping = 10.0;  // GHz
+  const std::complex<double> eps_f =
+      eps + strength * resonance * resonance /
+                (resonance * resonance - 100.0 * 100.0 + 1i * 100.0 * damping);
+  REQUIRE(eps_f.imag() < 0.0);
+  FloquetInterface interface(
+      temp_dir, {{"Permittivity", 1.0}},
+      {{"Permittivity",
+        {{"HighFrequencyLimit", eps},
+         {"Terms", nlohmann::json::array({{{"Type", "Lorentz"},
+                                           {"DeltaPermittivity", strength},
+                                           {"ResonanceFrequency", resonance},
+                                           {"DampingFrequency", damping}}})}}}},
+      kF, true, L, 2);
+  const auto &port = interface.Port(2);
+  int kept = 0, left_out = 0;
+  for (const auto &order : port.GetOrders())
+  {
+    const double kx = kF + order.B_mn(0), ky = order.B_mn(1);
+    auto gamma = std::sqrt(eps_f * k0 * k0 - kx * kx - ky * ky);
+    gamma = (gamma.imag() > 0.0) ? -gamma : gamma;  // Decays away from the cell
+    const auto factor = port.GetDeembeddingFactor(order.m, order.n);
+    CAPTURE(order.m, order.n, gamma, factor);
+    if (-gamma.imag() * L > std::log(1.0e3))
+    {
+      CHECK(std::isnan(std::abs(factor)));
+      left_out++;
+    }
+    else
+    {
+      CHECK(std::abs(factor - std::exp(1i * gamma * L)) < 1.0e-10 * std::abs(factor));
+      kept++;
+    }
+  }
+  CHECK(kept >= 5);
+  CHECK(left_out >= 4);
+}
+
 }  // namespace palace

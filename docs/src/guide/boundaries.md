@@ -773,7 +773,10 @@ for implementation details.
     the frequency and on the angle of incidence, and the incident wave, the (0,0) order of
     a driven port or a plane wave which enters through the port, with its own. The
     reference plane must stay in the homogeneous medium of the port, for example to refer
-    the reflection phase of the unit cell of a metasurface to its surface.
+    the reflection phase of the unit cell of a metasurface to its surface. In a lossy
+    frequency-dependent medium, orders below cutoff also carry some power and have
+    S-parameters. With an offset, those which decay by more than 60 dB between the reference
+    plane and the port are `nan`, since they reach the port below the discretization error.
 
     The port boundary must be planar and on the true boundary of the computational domain.
     The medium adjacent to the port must be homogeneous and isotropic. For a

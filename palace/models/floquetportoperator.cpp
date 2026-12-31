@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <fmt/core.h>
 #include <mfem.hpp>
@@ -764,7 +765,15 @@ std::complex<double> FloquetPortData::GetDeembeddingFactor(int m, int n) const
   {
     return 1.0;
   }
-  return GetDeembeddingFactor(mode_assembly::PropagationConstant(FindOrder(m, n).gamma_sq));
+  const auto gamma_sq = FindOrder(m, n).gamma_sq;
+  const auto gamma = mode_assembly::PropagationConstant(gamma_sq);
+  if (gamma_sq.real() < 0.0 && -gamma.imag() * d_offset > std::log(1.0e3))
+  {
+    // The order is below cutoff, and reaches the port below the discretization error, which
+    // the factor would amplify.
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  return GetDeembeddingFactor(gamma);
 }
 
 std::complex<double> FloquetPortData::DtNEigenvalue(bool is_te, std::complex<double> gamma,

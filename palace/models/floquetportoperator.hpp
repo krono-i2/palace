@@ -115,7 +115,8 @@ public:
   // the outgoing propagation constant γ_mn of the order and the offset d of the port: it
   // moves the reference plane of the S-parameters of the order by d into the model, both
   // for an outgoing order observed at the port and for the incident order of the port
-  // when it is driven. 1 without an offset.
+  // when it is driven. 1 without an offset, and NaN for an order below cutoff, which
+  // carries power only in a lossy medium, if it decays by more than 60 dB over the offset.
   std::complex<double> GetDeembeddingFactor(int m, int n) const;
   // The same for a wave with the normal propagation constant γ, such as a plane wave which
   // enters through the port.
