@@ -6,12 +6,14 @@
 
 #include <cmath>
 #include <complex>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <numbers>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include <mfem.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -160,6 +162,132 @@ TEST_CASE("Floquet BZ Wrapping Offset", "[floquetport][Serial]")
 }
 
 // =============================================================================
+// The interface between two media, between two Floquet ports
+// =============================================================================
+namespace
+{
+
+// A square cell of 0.5 mm with medium 1 (domain attribute 1) below z = L / 2 and medium 2
+// (attribute 2) above, between the Floquet ports 1 (z = 0), which is excited, and 2 (z =
+// L), at 100 GHz, with the Floquet wave vector kF along x. The media are given by their
+// entries of "Materials" without the attributes, and the offset is that of both ports, in
+// mm.
+struct FloquetInterface
+{
+  static constexpr double L = 0.25;
+
+  // Wavenumber of vacuum in 1/mm, the mesh length unit, which is also that of the solver.
+  static double Wavenumber()
+  {
+    return 2.0 * std::numbers::pi * 1.0e11 * 1.0e-3 / electromagnetics::c0_;
+  }
+
+  MPI_Comm comm = Mpi::World();
+  IoData iodata{Units(1.0e-3, 1.0e-3)};
+  std::vector<std::unique_ptr<Mesh>> mesh;
+  std::unique_ptr<SpaceOperator> space_op;
+  double omega;
+
+  FloquetInterface(const std::filesystem::path &dir, nlohmann::json medium1,
+                   nlohmann::json medium2, double kF, bool is_te, double offset = 0.0,
+                   int max_order = 0)
+  {
+    using json = nlohmann::json;
+    iodata.model.L0 = 1.0e-3;
+    iodata.model.Lc = 1.0;
+    iodata.problem.type = ProblemType::DRIVEN;
+    iodata.solver.order = 3;
+    iodata.solver.driven.sample_f = {100.0};  // GHz
+    // Precondition with a sparse direct solve of the complex-valued system, without the
+    // low-rank port terms: GMRES converges in a few iterations. (With multigrid and its
+    // real-valued coarse solve, the TM solve at oblique incidence converges slowly.)
+    iodata.solver.linear.mg_max_levels = 1;
+    iodata.solver.linear.complex_coarse_solve = true;
+    iodata.solver.linear.tol = 1.0e-10;
+    medium1["Attributes"] = json::array({1});
+    medium2["Attributes"] = json::array({2});
+    iodata.domains =
+        config::DomainData(json{{"Materials", json::array({medium1, medium2})}});
+    // MakeCartesian3D boundary attributes: 1 (z = 0), 6 (z = L), 5 and 3 (x faces), 2 and
+    // 4 (y faces).
+    iodata.boundaries = config::BoundaryData(json{
+        {"Periodic",
+         {{"FloquetWaveVector", json::array({kF, 0.0, 0.0})},
+          {"BoundaryPairs", json::array({{{"DonorAttributes", json::array({5})},
+                                          {"ReceiverAttributes", json::array({3})}},
+                                         {{"DonorAttributes", json::array({2})},
+                                          {"ReceiverAttributes", json::array({4})}}})}}},
+        {"FloquetPort", json::array({{{"Index", 1},
+                                      {"Attributes", json::array({1})},
+                                      {"Excitation", 1},
+                                      {"IncidentPolarization", is_te ? "TE" : "TM"},
+                                      {"MaxOrder", max_order},
+                                      {"Offset", offset}},
+                                     {{"Index", 2},
+                                      {"Attributes", json::array({6})},
+                                      {"MaxOrder", max_order},
+                                      {"Offset", offset}}})}});
+    iodata.CheckConfiguration();
+    iodata.model.mesh = (dir / "floquet_interface.mesh").string();
+    if (Mpi::Root(comm))
+    {
+      constexpr double a = 0.5;
+      auto box = mfem::Mesh::MakeCartesian3D(3, 3, 8, mfem::Element::HEXAHEDRON, a, a, L);
+      mfem::Vector center(3);
+      for (int e = 0; e < box.GetNE(); e++)
+      {
+        box.GetElementCenter(e, center);
+        box.SetAttribute(e, (center(2) < 0.5 * L) ? 1 : 2);
+      }
+      box.SetAttributes();
+      std::ofstream ofs(iodata.model.mesh);
+      box.Print(ofs);
+    }
+    Mpi::Barrier(comm);
+    auto smesh = mesh::Load(iodata, comm);
+    iodata.NondimensionalizeInputs(smesh);
+    mesh.push_back(std::make_unique<Mesh>(mesh::Partition(iodata, std::move(smesh), comm)));
+    space_op = std::make_unique<SpaceOperator>(iodata, mesh);
+    omega = iodata.solver.driven.sample_f.front();
+    REQUIRE_THAT(omega, WithinRel(Wavenumber(), 1.0e-12));
+    space_op->GetFloquetPortOp().Initialize(omega);
+  }
+
+  const FloquetPortData &Port(int idx) const
+  {
+    return std::as_const(*space_op).GetFloquetPortOp().GetPort(idx);
+  }
+
+  // The electric field with port 1 excited.
+  GridFunction Solve()
+  {
+    auto K = space_op->GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
+    auto C = space_op->GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+    auto M = space_op->GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+    auto A2 = space_op->GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
+    auto A = space_op->GetSystemMatrix(1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i,
+                                       K.get(), C.get(), M.get(), A2.get());
+    auto P = space_op->GetPreconditionerMatrix<ComplexOperator>(
+        1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i, omega);
+    ComplexKspSolver ksp(iodata, space_op->GetNDSpaces(), &space_op->GetH1Spaces());
+    ksp.SetOperators(*A, *P);
+    ComplexVector RHS, E;
+    RHS.UseDevice(true);
+    E.UseDevice(true);
+    REQUIRE(space_op->GetExcitationVector(1, omega, RHS));
+    E.SetSize(RHS.Size());
+    E = 0.0;
+    ksp.Mult(RHS, E);
+    GridFunction E_gf(space_op->GetNDSpace(), true);
+    E_gf.Real().SetFromTrueDofs(E.Real());
+    E_gf.Imag().SetFromTrueDofs(E.Imag());
+    return E_gf;
+  }
+};
+
+}  // namespace
+
+// =============================================================================
 // A port which is not driven, with its specular order below cutoff
 // =============================================================================
 TEST_CASE_METHOD(test::SharedTempDir, "Floquet port terminating an evanescent field",
@@ -181,22 +309,8 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port terminating an evanescent fi
   const auto [gain, metal] =
       GENERATE(table<bool, bool>({{false, false}, {true, false}, {true, true}}));
   CAPTURE(is_te, gain, metal);
-  MPI_Comm comm = Mpi::World();
-  IoData iodata{Units(1.0e-3, 1.0e-3)};
-  iodata.model.L0 = 1.0e-3;
-  iodata.model.Lc = 1.0;
-  iodata.problem.type = ProblemType::DRIVEN;
-  iodata.solver.order = 3;
-  iodata.solver.driven.sample_f = {100.0};  // GHz
-  // Precondition with a sparse direct solve of the complex-valued system, without the
-  // low-rank port terms: GMRES converges in a few iterations. (With multigrid and its
-  // real-valued coarse solve, the TM solve at oblique incidence converges slowly.)
-  iodata.solver.linear.mg_max_levels = 1;
-  iodata.solver.linear.complex_coarse_solve = true;
-  iodata.solver.linear.tol = 1.0e-10;
-  // Wavenumbers in 1/mm, the mesh length unit: k₀ of vacuum and the tangential k_F.
   constexpr double eps1 = 4.0, eps2 = 1.0;
-  const double k0 = 2.0 * std::numbers::pi * 1.0e11 * 1.0e-3 / electromagnetics::c0_;
+  const double k0 = FloquetInterface::Wavenumber();
   const double kF = std::sqrt(eps1) * k0 * std::sin(std::numbers::pi / 4.0);
   json permittivity2 = eps2;
   std::complex<double> eps2_f = eps2;
@@ -216,58 +330,13 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port terminating an evanescent fi
     }
     permittivity2 = {{"HighFrequencyLimit", eps2}, {"Terms", terms}};
   }
-  iodata.domains = config::DomainData(json{
-      {"Materials", json::array({{{"Attributes", json::array({1})}, {"Permittivity", eps1}},
-                                 {{"Attributes", json::array({2})},
-                                  {"Permittivity", permittivity2}}})}});
-  // MakeCartesian3D boundary attributes: 1 (z = 0), 6 (z = L), 5 and 3 (x faces), 2 and
-  // 4 (y faces).
-  iodata.boundaries = config::BoundaryData(json{
-      {"Periodic",
-       {{"FloquetWaveVector", json::array({kF, 0.0, 0.0})},
-        {"BoundaryPairs", json::array({{{"DonorAttributes", json::array({5})},
-                                        {"ReceiverAttributes", json::array({3})}},
-                                       {{"DonorAttributes", json::array({2})},
-                                        {"ReceiverAttributes", json::array({4})}}})}}},
-      {"FloquetPort",
-       json::array({{{"Index", 1},
-                     {"Attributes", json::array({1})},
-                     {"Excitation", 1},
-                     {"IncidentPolarization", is_te ? "TE" : "TM"},
-                     {"MaxOrder", 0}},
-                    {{"Index", 2}, {"Attributes", json::array({6})}, {"MaxOrder", 0}}})}});
-  iodata.CheckConfiguration();
-  constexpr double a = 0.5, L = 0.25;
-  iodata.model.mesh = (temp_dir / "floquet_tir.mesh").string();
-  if (Mpi::Root(comm))
-  {
-    // The dielectric (attribute 1) below z = L / 2, vacuum (attribute 2) above.
-    auto box = mfem::Mesh::MakeCartesian3D(3, 3, 8, mfem::Element::HEXAHEDRON, a, a, L);
-    mfem::Vector center(3);
-    for (int e = 0; e < box.GetNE(); e++)
-    {
-      box.GetElementCenter(e, center);
-      box.SetAttribute(e, (center(2) < 0.5 * L) ? 1 : 2);
-    }
-    box.SetAttributes();
-    std::ofstream ofs(iodata.model.mesh);
-    box.Print(ofs);
-  }
-  Mpi::Barrier(comm);
-  auto smesh = mesh::Load(iodata, comm);
-  iodata.NondimensionalizeInputs(smesh);
-  std::vector<std::unique_ptr<Mesh>> mesh;
-  mesh.push_back(std::make_unique<Mesh>(mesh::Partition(iodata, std::move(smesh), comm)));
-  SpaceOperator space_op(iodata, mesh);
-
-  const double omega = iodata.solver.driven.sample_f.front();
-  REQUIRE_THAT(omega, WithinRel(k0, 1.0e-12));
-  auto &floquet_op = space_op.GetFloquetPortOp();
-  floquet_op.Initialize(omega);
+  FloquetInterface interface(temp_dir, {{"Permittivity", eps1}},
+                             {{"Permittivity", permittivity2}}, kF, is_te);
+  const auto &port1 = interface.Port(1), &port2 = interface.Port(2);
   // The (0,0) order of port 2 carries no power outward. Its Robin reference is the decaying
   // root in the metal, and otherwise zero.
   const std::complex<double> gamma2 = -1i * std::sqrt(kF * kF - eps2_f * k0 * k0);
-  const auto gamma0 = floquet_op.GetPort(2).GetGamma0();
+  const auto gamma0 = port2.GetGamma0();
   if (metal)
   {
     REQUIRE(std::abs(gamma0 - gamma2) < 1.0e-12 * k0);
@@ -277,36 +346,13 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port terminating an evanescent fi
     REQUIRE(gamma0 == 0.0);
   }
 
-  ComplexVector E;
-  {
-    auto K = space_op.GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
-    auto C = space_op.GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
-    auto M = space_op.GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
-    auto A2 = space_op.GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
-    auto A = space_op.GetSystemMatrix(1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i,
-                                      K.get(), C.get(), M.get(), A2.get());
-    auto P = space_op.GetPreconditionerMatrix<ComplexOperator>(
-        1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i, omega);
-    ComplexKspSolver ksp(iodata, space_op.GetNDSpaces(), &space_op.GetH1Spaces());
-    ksp.SetOperators(*A, *P);
-    ComplexVector RHS;
-    RHS.UseDevice(true);
-    E.UseDevice(true);
-    REQUIRE(space_op.GetExcitationVector(1, omega, RHS));
-    E.SetSize(RHS.Size());
-    E = 0.0;
-    ksp.Mult(RHS, E);
-  }
-  GridFunction E_gf(space_op.GetNDSpace(), true);
-  E_gf.Real().SetFromTrueDofs(E.Real());
-  E_gf.Imag().SetFromTrueDofs(E.Imag());
-
+  const auto E = interface.Solve();
   std::map<std::tuple<int, int, bool>, std::complex<double>> S1, S2;
-  REQUIRE_NOTHROW(S1 = floquet_op.GetPort(1).GetAllSParameters(E_gf, true));
-  REQUIRE_NOTHROW(S2 = floquet_op.GetPort(2).GetAllSParameters(E_gf));
+  REQUIRE_NOTHROW(S1 = port1.GetAllSParameters(E, true));
+  REQUIRE_NOTHROW(S2 = port2.GetAllSParameters(E));
   CHECK(S2.empty());
   // An evanescent order cannot be the incident mode.
-  CHECK_THROWS(floquet_op.GetPort(2).GetAllSParameters(E_gf, true));
+  CHECK_THROWS(port2.GetAllSParameters(E, true));
 
   const double gamma1 = std::sqrt(eps1 * k0 * k0 - kF * kF);
   const std::complex<double> lambda1 = is_te ? gamma1 : eps1 * k0 * k0 / gamma1;
@@ -320,7 +366,7 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port terminating an evanescent fi
   {
     REQUIRE_THAT(std::abs(r), WithinRel(1.0, 1.0e-14));
   }
-  const auto S11_expected = r * std::exp(-1i * gamma1 * L);
+  const auto S11_expected = r * std::exp(-1i * gamma1 * FloquetInterface::L);
   REQUIRE(S1.size() == 2);
   const auto S11 = S1.at({0, 0, is_te}), S11_cross = S1.at({0, 0, !is_te});
   CAPTURE(S11, S11_expected, S11_cross);
@@ -487,97 +533,17 @@ TEST_CASE_METHOD(test::SharedTempDir, "Floquet port de-embedding to an interface
   // the TE/TM bases of the two ports. Without the offsets, S11 has the phase of the path
   // to the interface and back, exp(−2i γ₁ L / 2), which the offset of port 1 removes on
   // both the incident and the reflected waves.
-  using json = nlohmann::json;
   const bool is_te = GENERATE(true, false);
   CAPTURE(is_te);
-  MPI_Comm comm = Mpi::World();
-  IoData iodata{Units(1.0e-3, 1.0e-3)};
-  iodata.model.L0 = 1.0e-3;
-  iodata.model.Lc = 1.0;
-  iodata.problem.type = ProblemType::DRIVEN;
-  iodata.solver.order = 3;
-  iodata.solver.driven.sample_f = {100.0};  // GHz
-  iodata.solver.linear.mg_max_levels = 1;
-  iodata.solver.linear.complex_coarse_solve = true;
-  iodata.solver.linear.tol = 1.0e-10;
-  constexpr double eps1 = 4.0, eps2 = 1.0;
-  const double k0 = 2.0 * std::numbers::pi * 1.0e11 * 1.0e-3 / electromagnetics::c0_;
+  constexpr double eps1 = 4.0, eps2 = 1.0, L = FloquetInterface::L;
+  const double k0 = FloquetInterface::Wavenumber();
   const double kF = std::sqrt(eps1) * k0 * std::sin(20.0 * std::numbers::pi / 180.0);
-  constexpr double a = 0.5, L = 0.25;
-  iodata.domains = config::DomainData(
-      json{{"Materials",
-            json::array({{{"Attributes", json::array({1})}, {"Permittivity", eps1}},
-                         {{"Attributes", json::array({2})}, {"Permittivity", eps2}}})}});
-  iodata.boundaries = config::BoundaryData(
-      json{{"Periodic",
-            {{"FloquetWaveVector", json::array({kF, 0.0, 0.0})},
-             {"BoundaryPairs", json::array({{{"DonorAttributes", json::array({5})},
-                                             {"ReceiverAttributes", json::array({3})}},
-                                            {{"DonorAttributes", json::array({2})},
-                                             {"ReceiverAttributes", json::array({4})}}})}}},
-           {"FloquetPort", json::array({{{"Index", 1},
-                                         {"Attributes", json::array({1})},
-                                         {"Excitation", 1},
-                                         {"IncidentPolarization", is_te ? "TE" : "TM"},
-                                         {"MaxOrder", 0},
-                                         {"Offset", 0.5 * L}},
-                                        {{"Index", 2},
-                                         {"Attributes", json::array({6})},
-                                         {"MaxOrder", 0},
-                                         {"Offset", 0.5 * L}}})}});
-  iodata.CheckConfiguration();
-  iodata.model.mesh = (temp_dir / "floquet_interface.mesh").string();
-  if (Mpi::Root(comm))
-  {
-    auto box = mfem::Mesh::MakeCartesian3D(3, 3, 8, mfem::Element::HEXAHEDRON, a, a, L);
-    mfem::Vector center(3);
-    for (int e = 0; e < box.GetNE(); e++)
-    {
-      box.GetElementCenter(e, center);
-      box.SetAttribute(e, (center(2) < 0.5 * L) ? 1 : 2);
-    }
-    box.SetAttributes();
-    std::ofstream ofs(iodata.model.mesh);
-    box.Print(ofs);
-  }
-  Mpi::Barrier(comm);
-  auto smesh = mesh::Load(iodata, comm);
-  iodata.NondimensionalizeInputs(smesh);
-  std::vector<std::unique_ptr<Mesh>> mesh;
-  mesh.push_back(std::make_unique<Mesh>(mesh::Partition(iodata, std::move(smesh), comm)));
-  SpaceOperator space_op(iodata, mesh);
-
-  const double omega = iodata.solver.driven.sample_f.front();
-  auto &floquet_op = space_op.GetFloquetPortOp();
-  floquet_op.Initialize(omega);
-
-  ComplexVector E;
-  {
-    auto K = space_op.GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
-    auto C = space_op.GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
-    auto M = space_op.GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
-    auto A2 = space_op.GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
-    auto A = space_op.GetSystemMatrix(1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i,
-                                      K.get(), C.get(), M.get(), A2.get());
-    auto P = space_op.GetPreconditionerMatrix<ComplexOperator>(
-        1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i, omega);
-    ComplexKspSolver ksp(iodata, space_op.GetNDSpaces(), &space_op.GetH1Spaces());
-    ksp.SetOperators(*A, *P);
-    ComplexVector RHS;
-    RHS.UseDevice(true);
-    E.UseDevice(true);
-    REQUIRE(space_op.GetExcitationVector(1, omega, RHS));
-    E.SetSize(RHS.Size());
-    E = 0.0;
-    ksp.Mult(RHS, E);
-  }
-  GridFunction E_gf(space_op.GetNDSpace(), true);
-  E_gf.Real().SetFromTrueDofs(E.Real());
-  E_gf.Imag().SetFromTrueDofs(E.Imag());
-
-  const auto &port1 = floquet_op.GetPort(1), &port2 = floquet_op.GetPort(2);
-  const auto S1 = port1.GetAllSParameters(E_gf, true);
-  const auto S2 = port2.GetAllSParameters(E_gf);
+  FloquetInterface interface(temp_dir, {{"Permittivity", eps1}}, {{"Permittivity", eps2}},
+                             kF, is_te, 0.5 * L);
+  const auto &port1 = interface.Port(1), &port2 = interface.Port(2);
+  const auto E = interface.Solve();
+  const auto S1 = port1.GetAllSParameters(E, true);
+  const auto S2 = port2.GetAllSParameters(E);
   REQUIRE(S1.size() == 2);
   REQUIRE(S2.size() == 2);
 
