@@ -764,11 +764,7 @@ std::complex<double> FloquetPortData::GetDeembeddingFactor(int m, int n) const
   {
     return 1.0;
   }
-  const auto it = std::ranges::find_if(orders, [m, n](const FloquetOrder &order)
-                                       { return order.m == m && order.n == n; });
-  MFEM_VERIFY(it != orders.end(),
-              "Floquet order (" << m << ", " << n << ") is not enumerated on the port!");
-  return GetDeembeddingFactor(mode_assembly::PropagationConstant(it->gamma_sq));
+  return GetDeembeddingFactor(mode_assembly::PropagationConstant(FindOrder(m, n).gamma_sq));
 }
 
 std::complex<double> FloquetPortData::DtNEigenvalue(bool is_te, std::complex<double> gamma,
@@ -803,13 +799,19 @@ void FloquetPortData::AddBoundaryTerms(std::vector<const ComplexVector *> &v,
   }
 }
 
-double FloquetPortData::GetOrientation(int m, int n) const
+const FloquetOrder &FloquetPortData::FindOrder(int m, int n) const
 {
   const auto it = std::ranges::find_if(orders, [m, n](const FloquetOrder &order)
                                        { return order.m == m && order.n == n; });
   MFEM_VERIFY(it != orders.end(), "Floquet order (" << m << ", " << n << ") not found!");
-  const auto &e_te = it->e_pol[PolIndex(true)];
-  const auto &e_tm = it->e_pol[PolIndex(false)];
+  return *it;
+}
+
+double FloquetPortData::GetOrientation(int m, int n) const
+{
+  const auto &order = FindOrder(m, n);
+  const auto &e_te = order.e_pol[PolIndex(true)];
+  const auto &e_tm = order.e_pol[PolIndex(false)];
   const double orientation = (e_te(1) * e_tm(2) - e_te(2) * e_tm(1)) * port_normal(0) +
                              (e_te(2) * e_tm(0) - e_te(0) * e_tm(2)) * port_normal(1) +
                              (e_te(0) * e_tm(1) - e_te(1) * e_tm(0)) * port_normal(2);
@@ -959,12 +961,7 @@ bool FloquetPortData::AddExcitationVector(double omega, ComplexVector &RHS) cons
   // f = Σ_p s_p × conj(v_p) for the (0,0) TE and TM modes: conj(v) appears because the
   // bilinear form uses v^T (not v^H), and the incident field ê exp(+iB·r) projects to
   // conj(v).
-  const auto it = std::ranges::find_if(orders, [](const FloquetOrder &order)
-                                       { return order.m == 0 && order.n == 0; });
-  if (it == orders.end())
-  {
-    return false;
-  }
+  const auto &order = FindOrder(0, 0);
   const auto s = GetExcitationCoefficients(omega);
   for (int p = 0; p < 2; p++)
   {
@@ -973,7 +970,7 @@ bool FloquetPortData::AddExcitationVector(double omega, ComplexVector &RHS) cons
       continue;
     }
     // RHS += s × conj(v) = (s_r + i s_i)(v_r - i v_i)
-    const auto &mode = it->v[p];
+    const auto &mode = order.v[p];
     RHS.Real().Add(s[p].real(), mode.Real());
     RHS.Real().Add(s[p].imag(), mode.Imag());
     RHS.Imag().Add(s[p].imag(), mode.Real());

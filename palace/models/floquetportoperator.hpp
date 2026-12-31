@@ -285,6 +285,9 @@ private:
   // Used internally by ComputeDtNCorrectionCoeff.
   std::complex<double> ComputeDtNFullCoeff(const FloquetOrder &order, bool is_te) const;
 
+  // The enumerated order (m, n), which must exist. The specular (0,0) order always does.
+  const FloquetOrder &FindOrder(int m, int n) const;
+
   void EnumerateOrders();
   void AssembleFourierProjections(mfem::ParFiniteElementSpace &nd_fespace);
   void UpdateModeVector(FloquetOrder &order, bool is_te) const;
